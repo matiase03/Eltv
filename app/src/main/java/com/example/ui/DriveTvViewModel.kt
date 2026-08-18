@@ -28,12 +28,13 @@ data class DriveTvUiState(
   val activeVideoForDetails: DriveItem? = null,
   val currentPlayingVideo: DriveItem? = null,
   val currentPlayingInitialPos: Long = 0L,
+  val currentStreamUrl: String? = null,
   val isAccountDialogOpen: Boolean = false
 )
 
 class DriveTvViewModel @JvmOverloads constructor(
   application: Application,
-  private val accountRepository: AccountRepository = AccountRepository(application),
+  val accountRepository: AccountRepository = AccountRepository(application),
   private val driveRepository: DriveRepository = DriveRepository(),
   private val playbackRepository: PlaybackRepository = PlaybackRepository(application)
 ) : AndroidViewModel(application) {
@@ -66,7 +67,10 @@ class DriveTvViewModel @JvmOverloads constructor(
     viewModelScope.launch {
       _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null)
       val currentFolder = _uiState.value.currentFolderPath.lastOrNull()
-      val token = _uiState.value.currentAccount?.accessToken ?: ""
+      // Se pide el token acá para que, si está vencido y hay refresh_token
+      // guardado (login por código de TV), se renueve solo antes de pedir
+      // el listado de archivos.
+      val token = accountRepository.getValidAccessToken() ?: _uiState.value.currentAccount?.accessToken ?: ""
 
       val result = if (currentFolder == null) {
         driveRepository.getSharedWithMeItems(
@@ -153,6 +157,21 @@ class DriveTvViewModel @JvmOverloads constructor(
     }
   }
 
+  /**
+   * Usado por el login con código de TV: acá sí llega un refresh_token real,
+   * así que las próximas renovaciones de sesión son automáticas.
+   */
+  fun addAccountWithRefresh(token: String, refreshToken: String?, expiresInSeconds: Int) {
+    viewModelScope.launch {
+      accountRepository.addOrUpdateAccount(
+        token = token,
+        refreshToken = refreshToken,
+        expiresInSeconds = expiresInSeconds
+      )
+      _uiState.value = _uiState.value.copy(currentFolderPath = emptyList(), searchQuery = "")
+    }
+  }
+
   fun removeAccount(accountId: String) {
     viewModelScope.launch {
       accountRepository.removeAccount(accountId)
@@ -164,14 +183,23 @@ class DriveTvViewModel @JvmOverloads constructor(
   }
 
   fun startPlayback(item: DriveItem, resume: Boolean) {
-    val progress = playbackRepository.getProgress(item.id)
-    val initialPos = if (resume && progress != null) progress.positionMs else 0L
+    viewModelScope.launch {
+      // Antes de armar la URL de streaming, nos aseguramos de tener un
+      // access_token vigente (se renueva solo si hace falta).
+      val freshToken = accountRepository.getValidAccessToken()
+        ?: _uiState.value.currentAccount?.accessToken.orEmpty()
 
-    _uiState.value = _uiState.value.copy(
-      activeVideoForDetails = null,
-      currentPlayingVideo = item,
-      currentPlayingInitialPos = initialPos
-    )
+      val progress = playbackRepository.getProgress(item.id)
+      val initialPos = if (resume && progress != null) progress.positionMs else 0L
+      val streamUrl = driveRepository.getStreamUrl(item.id, freshToken)
+
+      _uiState.value = _uiState.value.copy(
+        activeVideoForDetails = null,
+        currentPlayingVideo = item,
+        currentPlayingInitialPos = initialPos,
+        currentStreamUrl = streamUrl
+      )
+    }
   }
 
   fun closePlayback(lastPositionMs: Long, durationMs: Long) {
@@ -186,7 +214,8 @@ class DriveTvViewModel @JvmOverloads constructor(
     }
     _uiState.value = _uiState.value.copy(
       currentPlayingVideo = null,
-      currentPlayingInitialPos = 0L
+      currentPlayingInitialPos = 0L,
+      currentStreamUrl = null
     )
   }
 

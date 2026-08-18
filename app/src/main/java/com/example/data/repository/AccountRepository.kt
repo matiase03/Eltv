@@ -2,7 +2,10 @@ package com.example.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.BuildConfig
 import com.example.data.model.GoogleAccount
+import com.example.data.network.AuthApiService
+import com.example.data.network.DeviceCodeResponse
 import com.example.data.network.DriveApiService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,9 +16,26 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+/**
+ * Resultado de cada intento de "polling" contra el endpoint de token
+ * mientras esperamos que el usuario confirme el login desde su celular.
+ */
+sealed class DevicePollResult {
+  data class Success(
+    val accessToken: String,
+    val refreshToken: String?,
+    val expiresInSeconds: Int
+  ) : DevicePollResult()
+
+  object Pending : DevicePollResult()
+  object SlowDown : DevicePollResult()
+  data class Error(val message: String) : DevicePollResult()
+}
+
 class AccountRepository(
   private val context: Context,
-  private val apiService: DriveApiService = DriveApiService.create()
+  private val apiService: DriveApiService = DriveApiService.create(),
+  private val authApi: AuthApiService = AuthApiService.create()
 ) {
   private val prefs: SharedPreferences =
     context.getSharedPreferences("drive_tv_accounts", Context.MODE_PRIVATE)
@@ -113,7 +133,8 @@ class AccountRepository(
     token: String,
     customEmail: String? = null,
     customName: String? = null,
-    refreshToken: String? = null
+    refreshToken: String? = null,
+    expiresInSeconds: Int = 3600
   ): Result<GoogleAccount> = withContext(Dispatchers.IO) {
     try {
       var email = customEmail ?: "cuenta_${System.currentTimeMillis()}@gmail.com"
@@ -145,7 +166,7 @@ class AccountRepository(
         avatarUrl = avatar,
         accessToken = token,
         refreshToken = refreshToken ?: existing?.refreshToken,
-        expiresAt = System.currentTimeMillis() + (3600 * 1000),
+        expiresAt = System.currentTimeMillis() + (expiresInSeconds * 1000L),
         isCurrent = true
       )
 
@@ -170,5 +191,99 @@ class AccountRepository(
     _accounts.value = finalList
     _currentAccount.value = finalList.firstOrNull { it.id == newActive }
     saveAccounts(finalList, newActive)
+  }
+
+  // ---------------------------------------------------------------------
+  // Device Flow (login "tipo TV": código + verificación desde el celular)
+  // ---------------------------------------------------------------------
+
+  suspend fun requestDeviceCode(): Result<DeviceCodeResponse> = withContext(Dispatchers.IO) {
+    try {
+      val clientId = BuildConfig.GOOGLE_CLIENT_ID
+      if (clientId.isBlank() || clientId == "TU_GOOGLE_CLIENT_ID") {
+        return@withContext Result.failure(
+          IllegalStateException(
+            "Falta configurar GOOGLE_CLIENT_ID (y GOOGLE_CLIENT_SECRET) en el archivo .env del proyecto."
+          )
+        )
+      }
+      val scope = "https://www.googleapis.com/auth/drive.readonly email profile"
+      Result.success(authApi.requestDeviceCode(clientId, scope))
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+  }
+
+  suspend fun pollDeviceToken(deviceCode: String): DevicePollResult = withContext(Dispatchers.IO) {
+    try {
+      val clientId = BuildConfig.GOOGLE_CLIENT_ID
+      val clientSecret = BuildConfig.GOOGLE_CLIENT_SECRET
+      val response = authApi.pollDeviceToken(clientId, clientSecret, deviceCode)
+
+      if (response.isSuccessful) {
+        val body = response.body()
+        val token = body?.accessToken
+        if (!token.isNullOrBlank()) {
+          DevicePollResult.Success(token, body.refreshToken, body.expiresIn ?: 3600)
+        } else {
+          DevicePollResult.Error("Respuesta inválida del servidor de Google")
+        }
+      } else {
+        val errBody = response.errorBody()?.string().orEmpty()
+        when {
+          errBody.contains("authorization_pending") -> DevicePollResult.Pending
+          errBody.contains("slow_down") -> DevicePollResult.SlowDown
+          errBody.contains("expired_token") -> DevicePollResult.Error("El código expiró. Generá uno nuevo.")
+          errBody.contains("access_denied") -> DevicePollResult.Error("Cancelaste el acceso desde tu celular.")
+          else -> DevicePollResult.Error("Error de Google (${response.code()}). Revisá el Client ID/Secret.")
+        }
+      }
+    } catch (e: Exception) {
+      DevicePollResult.Error(e.localizedMessage ?: "Error de red")
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Refresh automático: se llama antes de cada request a Drive. Si el
+  // access_token está vencido o por vencer y hay refresh_token guardado,
+  // pide uno nuevo solo, sin que el usuario tenga que hacer nada.
+  // ---------------------------------------------------------------------
+
+  suspend fun getValidAccessToken(): String? = withContext(Dispatchers.IO) {
+    val account = _currentAccount.value ?: return@withContext null
+    val fiveMinutesMs = 5 * 60 * 1000L
+    val needsRefresh = account.accessToken.isBlank() ||
+      System.currentTimeMillis() >= (account.expiresAt - fiveMinutesMs)
+
+    if (!needsRefresh) {
+      return@withContext account.accessToken
+    }
+
+    val refreshToken = account.refreshToken
+    if (refreshToken.isNullOrBlank()) {
+      // No hay refresh_token (por ejemplo, cuentas cargadas con el método
+      // manual de pegar token): no podemos renovar solos.
+      return@withContext account.accessToken.ifBlank { null }
+    }
+
+    try {
+      val clientId = BuildConfig.GOOGLE_CLIENT_ID
+      val clientSecret = BuildConfig.GOOGLE_CLIENT_SECRET
+      val result = authApi.refreshAccessToken(clientId, clientSecret, refreshToken)
+
+      val updated = account.copy(
+        accessToken = result.accessToken,
+        expiresAt = System.currentTimeMillis() + (result.expiresIn * 1000L)
+      )
+      val updatedList = _accounts.value.map { if (it.id == updated.id) updated else it }
+      _accounts.value = updatedList
+      _currentAccount.value = updated
+      saveAccounts(updatedList, updated.id)
+
+      updated.accessToken
+    } catch (e: Exception) {
+      e.printStackTrace()
+      account.accessToken.ifBlank { null }
+    }
   }
 }

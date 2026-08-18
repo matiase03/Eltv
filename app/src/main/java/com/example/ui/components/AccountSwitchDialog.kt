@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import com.example.data.model.GoogleAccount
+import com.example.data.repository.AccountRepository
 import com.example.ui.theme.TvBackground
 import com.example.ui.theme.TvFocusBorder
 import com.example.ui.theme.TvPrimaryBlue
@@ -76,13 +77,16 @@ import kotlinx.coroutines.launch
 fun AccountSwitchDialog(
   accounts: List<GoogleAccount>,
   currentAccount: GoogleAccount?,
+  accountRepository: AccountRepository,
   onDismiss: () -> Unit,
   onSelectAccount: (String) -> Unit,
   onAddAccount: (token: String, email: String?, name: String?) -> Unit,
+  onAddAccountWithRefresh: (token: String, refreshToken: String?, expiresInSeconds: Int) -> Unit,
   onRemoveAccount: (String) -> Unit
 ) {
   var isAddingAccount by remember { mutableStateOf(false) }
   var showOAuthDialog by remember { mutableStateOf(false) }
+  var showDeviceCodeDialog by remember { mutableStateOf(false) }
   var tokenInput by remember { mutableStateOf("") }
   var emailInput by remember { mutableStateOf("") }
   var nameInput by remember { mutableStateOf("") }
@@ -95,6 +99,18 @@ fun AccountSwitchDialog(
       onTokenExtracted = { token, email, name ->
         onAddAccount(token, email, name)
         showOAuthDialog = false
+        onDismiss()
+      }
+    )
+  }
+
+  if (showDeviceCodeDialog) {
+    DeviceCodeLoginDialog(
+      accountRepository = accountRepository,
+      onDismiss = { showDeviceCodeDialog = false },
+      onSuccess = { token, refreshToken, expiresInSeconds ->
+        onAddAccountWithRefresh(token, refreshToken, expiresInSeconds)
+        showDeviceCodeDialog = false
         onDismiss()
       }
     )
@@ -185,11 +201,20 @@ fun AccountSwitchDialog(
           Spacer(modifier = Modifier.height(16.dp))
 
           TvPrimaryButton(
-            text = "🔑 Iniciar sesión con Google (Cuenta + Celular)",
+            text = "📺 Conectar con código de TV (recomendado)",
+            icon = Icons.Default.Security,
+            onClick = { showDeviceCodeDialog = true },
+            modifier = Modifier.fillMaxWidth(),
+            testTag = "btn_google_signin_device_code"
+          )
+
+          Spacer(modifier = Modifier.height(8.dp))
+
+          TvSecondaryButton(
+            text = "🔑 Pegar Token Manual (alternativa)",
             icon = Icons.Default.Security,
             onClick = { showOAuthDialog = true },
-            modifier = Modifier.fillMaxWidth(),
-            testTag = "btn_google_signin_oauth"
+            modifier = Modifier.fillMaxWidth()
           )
 
           Spacer(modifier = Modifier.height(8.dp))

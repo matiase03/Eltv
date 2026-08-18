@@ -49,9 +49,9 @@ fun DriveTvApp(viewModel: DriveTvViewModel) {
   }
 
   Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-    if (uiState.currentPlayingVideo != null) {
+    if (uiState.currentPlayingVideo != null && uiState.currentStreamUrl != null) {
       val video = uiState.currentPlayingVideo!!
-      val streamUrl = viewModel.getStreamUrl(video.id)
+      val streamUrl = uiState.currentStreamUrl!!
       val playlist = uiState.items.filter { it.isVideo }
       val token = uiState.currentAccount?.accessToken ?: ""
 
@@ -107,12 +107,16 @@ fun DriveTvApp(viewModel: DriveTvViewModel) {
         AccountSwitchDialog(
           accounts = uiState.accounts,
           currentAccount = uiState.currentAccount,
+          accountRepository = viewModel.accountRepository,
           onDismiss = { viewModel.closeAccountDialog() },
           onSelectAccount = { accountId ->
             viewModel.selectAccount(accountId)
           },
           onAddAccount = { token, email, name ->
             viewModel.addAccount(token, email, name)
+          },
+          onAddAccountWithRefresh = { token, refreshToken, expiresInSeconds ->
+            viewModel.addAccountWithRefresh(token, refreshToken, expiresInSeconds)
           },
           onRemoveAccount = { accountId ->
             viewModel.removeAccount(accountId)
