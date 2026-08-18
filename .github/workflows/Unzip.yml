@@ -32,28 +32,48 @@ jobs:
           mkdir tmp_unzip
           unzip -o DriveTV-fixed.zip -d tmp_unzip
 
-      - name: Copy files to repo root excluding workflows
+      - name: Copy files to repo root excluding workflows (overwrite if needed)
         run: |
-          # Copia todo excepto cualquier cosa en .github/workflows
+          # Copia todo desde tmp_unzip/ a la raíz del repo,
+          # sobrescribiendo archivos existentes, pero EXCLUYE .github/workflows
           rsync -av --exclude='.github/workflows/**' --exclude='.github/workflows' tmp_unzip/ .
 
-      - name: List newly copied files (debug)
+      - name: Show what changed (debug)
         run: git status --porcelain
 
-      - name: Commit unzipped files and remove zip, then push to main
+      - name: Commit unzipped files and remove zip, then push to main (with retry)
         env:
           GITHUB_ACTOR: ${{ github.actor }}
         run: |
+          set -e
           git config user.name "${GITHUB_ACTOR}"
           git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+
           git add -A
-          git rm --ignore-unmatch DriveTV-fixed.zip
+          git rm --ignore-unmatch DriveTV-fixed.zip || true
+
           if git diff --staged --quiet; then
             echo "No changes to commit"
             exit 0
           fi
-          git commit -m "Unzip DriveTV-fixed.zip (excluding .github/workflows) and remove the zip"
-          git push origin HEAD:main
+
+          git commit -m "Unzip DriveTV-fixed.zip (excluyendo .github/workflows) y eliminar zip"
+
+          # Intento push; si falla por non-fast-forward intento rebase y volver a push
+          if git push origin HEAD:main; then
+            echo "Push exitoso"
+            exit 0
+          fi
+
+          echo "Push falló; intentando git pull --rebase y retry..."
+          git fetch origin main
+          if git pull --rebase origin main; then
+            echo "Rebase OK, reintentando push..."
+            git push origin HEAD:main || (echo "Push final falló" && exit 1)
+          else
+            echo "Pull --rebase falló; abortando to avoid force push"
+            exit 1
+          fi
 
       - name: Cleanup
         run: rm -rf tmp_unzip
